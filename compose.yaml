@@ -1,0 +1,16 @@
+services:
+  kubb:
+    build: .
+    environment:
+      TMDB_READ_TOKEN: ${TMDB_READ_TOKEN:-}
+      TMDB_LANGUAGE: ${TMDB_LANGUAGE:-zh-TW}
+    init: true
+    restart: unless-stopped
+    shm_size: 256m
+    volumes:
+      - kubb-config:/app/config
+    ports:
+      - "127.0.0.1:17000:7000"
+
+volumes:
+  kubb-config:
