@@ -25,6 +25,6 @@ Kubb.tv provides catalog posters. TMDB can supply artwork on detail pages and ep
 
 You can set `TMDB_READ_TOKEN` in the Compose environment to provide artwork for default installs. `TMDB_LANGUAGE` defaults to `zh-TW` and can be set to `zh-CN`. Tokens entered on the Configure page are stored server-side in the `kubb-config` Docker volume. Configured install URLs contain a private configuration ID. Keep those URLs private.
 
-The container keeps Chromium running to read the HLS playlist that Kubb.tv's player receives. Stremio fetches the video directly, so playback depends on the client device's access to that stream. **Kubb.tv in browser** opens the original player.
+The container starts Chromium when it needs to read the HLS playlist from Kubb.tv's player and closes it after five minutes without a stream lookup. Browsing and search do not start Chromium. Stremio fetches the video directly, so playback depends on the client device's access to that stream. **Kubb.tv in browser** opens the original player.
 
 This product uses the TMDB API but is not endorsed or certified by TMDB.

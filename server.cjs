@@ -16,7 +16,7 @@ const catalogs = {
 };
 const manifest = {
   id: 'local.kubb.stremio',
-  version: '0.3.0',
+  version: '0.3.1',
   name: 'Kubb.tv',
   description: 'Browse and search Kubb.tv movies and series.',
   behaviorHints: { configurable: true },
@@ -234,10 +234,18 @@ async function enrichArtwork(meta, token) {
   }
 }
 
+const browserIdleMs = 5 * 60 * 1000;
 let browserPromise;
-function getBrowser() {
+let closingBrowser;
+let idleTimer;
+
+async function getBrowser() {
+  if (closingBrowser) await closingBrowser;
   browserPromise ??= chromium.launch({ headless: true }).then(browser => {
-    browser.once('disconnected', () => { browserPromise = undefined; });
+    const launched = browserPromise;
+    browser.once('disconnected', () => {
+      if (browserPromise === launched) browserPromise = undefined;
+    });
     return browser;
   }).catch(error => {
     browserPromise = undefined;
@@ -266,9 +274,28 @@ async function resolvePlaylist(pageUrl) {
 }
 
 const requests = new Map();
+
+function scheduleBrowserClose() {
+  if (requests.size || !browserPromise) return;
+  idleTimer = setTimeout(() => {
+    idleTimer = undefined;
+    const idleBrowser = browserPromise;
+    browserPromise = undefined;
+    closingBrowser = idleBrowser?.then(browser => browser.close())
+      .catch(error => console.warn('Chromium idle shutdown:', error.name))
+      .finally(() => { closingBrowser = undefined; });
+  }, browserIdleMs);
+  idleTimer.unref();
+}
+
 function resolveStream(id, page) {
   if (!requests.has(id)) {
-    requests.set(id, resolvePlaylist(page).finally(() => requests.delete(id)));
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+    requests.set(id, resolvePlaylist(page).finally(() => {
+      requests.delete(id);
+      scheduleBrowserClose();
+    }));
   }
   return requests.get(id);
 }
@@ -449,4 +476,3 @@ http.createServer(async (request, response) => {
   });
   response.end(JSON.stringify(payload ?? {}));
 }).listen(7000, '0.0.0.0');
-getBrowser().catch(error => console.warn('Chromium startup:', error.name));
