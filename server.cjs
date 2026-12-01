@@ -10,19 +10,20 @@ const site = 'https://www.kubb.tv';
 const api = 'https://m10.kubb.tv';
 const rank = 'https://rankv21.kubb.tv';
 const pageSize = 24;
+const prefix = 'kubb:';
 const catalogs = {
   movie: { id: 'kubb-movies', name: 'Kubb.tv Movies', category: '0,1,3' },
   series: { id: 'kubb-series', name: 'Kubb.tv Series', category: '0,1,4' },
 };
 const manifest = {
   id: 'local.kubb.stremio',
-  version: '0.3.1',
+  version: '0.4.0',
   name: 'Kubb.tv',
   description: 'Browse and search Kubb.tv movies and series.',
   behaviorHints: { configurable: true },
   resources: ['catalog', 'meta', 'stream'],
   types: Object.keys(catalogs),
-  idPrefixes: ['kubb:'],
+  idPrefixes: [prefix],
   catalogs: Object.entries(catalogs).map(([type, { id, name }]) => ({
     type, id, name, extra: [{ name: 'search' }, { name: 'skip' }],
   })),
@@ -183,55 +184,193 @@ async function tmdb(path, params, token) {
   return response.json();
 }
 
-async function enrichArtwork(meta, token) {
-  if (!token || !/^\d{4}$/.test(meta.releaseInfo || '')) return;
-  const movie = meta.type === 'movie';
-  const type = movie ? 'movie' : 'tv';
-  const locale = process.env.TMDB_LANGUAGE || 'zh-TW';
-  const part = movie ? null : meta.name.match(/^(.+?)\s*第(\d+|[一二三四五六七八九十])部$/);
-  const chineseNumbers = '一二三四五六七八九十';
-  const seasonNumber = part ? Number(part[2]) || chineseNumbers.indexOf(part[2]) + 1 : 1;
-  const searchName = part?.[1] || meta.name;
-  const title = normalizedTitle(searchName);
-  try {
-    const { results } = await tmdb(`search/${type}`, {
-      query: searchName, language: locale,
-      ...(!part || seasonNumber === 1 ? { [movie ? 'year' : 'first_air_date_year']: meta.releaseInfo } : {}),
-    }, token);
-    const matches = (results || []).filter(item => {
-      const names = movie ? [item.title, item.original_title] : [item.name, item.original_name];
-      const date = movie ? item.release_date : item.first_air_date;
-      return (part && seasonNumber > 1 || date?.slice(0, 4) === meta.releaseInfo) &&
-        names.some(name => normalizedTitle(name) === title);
-    });
-    if (matches.length !== 1) return;
-    const match = matches[0];
-    const season = meta.videos?.length
-      ? await tmdb(`tv/${match.id}/season/${seasonNumber}`, { language: locale }, token)
-      : undefined;
-    const episodes = season?.episodes;
-    if (part && (!season || (seasonNumber > 1 && season.air_date?.slice(0, 4) !== meta.releaseInfo))) return;
-    const kubbPoster = meta.poster;
-    const backdrop = tmdbImage(match.backdrop_path, 'w1280');
-    meta.poster = tmdbImage(season?.poster_path || match.poster_path, 'w500') || meta.poster;
-    meta.background = backdrop || meta.background;
-    if (!meta.videos?.length) return;
+async function getTitle(key, type) {
+  const details = await getDetails(key);
+  if (!details?.title) return undefined;
+  const meta = toMeta(details, type, key);
+  meta.background = imageUrl(details.background || details.backdrop) || meta.poster;
+  if (type === 'series') meta.videos = await getVideos(key, details);
+  return { meta };
+}
 
-    // Use the series backdrop where Kubb did not provide an episode image.
-    for (const video of meta.videos) {
-      if (video.thumbnail === kubbPoster) video.thumbnail = tmdbImage(match.backdrop_path, 'w300') || video.thumbnail;
-    }
-    // Require a complete numbered match before attaching episode-specific stills.
-    if (episodes?.length !== meta.videos.length || !meta.videos.every(video =>
-      /^\d+$/.test(video.title) && Number(video.title) === video.episode)) return;
-    const byNumber = new Map(episodes.map(episode => [episode.episode_number, episode]));
-    if (!meta.videos.every(video => byNumber.has(video.episode))) return;
-    for (const video of meta.videos) {
-      video.thumbnail = tmdbImage(byNumber.get(video.episode).still_path, 'w300') || video.thumbnail;
-    }
-  } catch (error) {
-    console.warn('TMDB artwork unavailable:', error.message);
+const matchCache = new Map();
+const aliasCache = new Map();
+
+function remember(cache, key, value, ttl) {
+  if (cache.size >= 500) cache.delete(cache.keys().next().value);
+  cache.set(key, { value, expires: Date.now() + ttl });
+}
+
+function recalled(cache, key) {
+  const entry = cache.get(key);
+  if (!entry || entry.expires <= Date.now()) {
+    cache.delete(key);
+    return undefined;
   }
+  return entry.value;
+}
+
+function namedPart(meta) {
+  const part = meta.type === 'series' && meta.name.match(/^(.+?)\s*第(\d+|[一二三四五六七八九十])[部季]$/);
+  const number = part ? Number(part[2]) || '一二三四五六七八九十'.indexOf(part[2]) + 1 : 1;
+  return { part: Boolean(part), season: number, name: part ? part[1] : meta.name };
+}
+
+function tmdbNames(item) {
+  return [item.title, item.name, item.original_title, item.original_name];
+}
+
+function numberedEpisodes(videos, episodes) {
+  if (!videos?.length || videos.length !== episodes?.length) return false;
+  const numbers = new Set(episodes.map(episode => episode.episode_number));
+  return numbers.size === videos.length && videos.every(video => {
+    const match = video.title.match(/^(?:第\s*)?(\d+)(?:\s*[集话話期])?$/);
+    return match && Number(match[1]) === video.episode && numbers.has(video.episode);
+  });
+}
+
+async function matchTitle(meta, token) {
+  const { part, season, name } = namedPart(meta);
+  const type = meta.type === 'movie' ? 'movie' : 'tv';
+  const language = process.env.TMDB_LANGUAGE || 'zh-TW';
+  const params = {
+    query: name,
+    ...(!part || season === 1 ? { [type === 'movie' ? 'year' : 'first_air_date_year']: meta.releaseInfo } : {}),
+  };
+  const title = normalizedTitle(name);
+  function exact(results) {
+    return (results || []).filter(item => {
+      const year = (item.release_date || item.first_air_date)?.slice(0, 4);
+      return ((part && season > 1) || year === meta.releaseInfo) &&
+        tmdbNames(item).some(value => normalizedTitle(value) === title);
+    });
+  }
+  let matches = exact((await tmdb(`search/${type}`, { ...params, language: 'zh-CN' }, token)).results);
+  if (!matches.length && language !== 'zh-CN') {
+    matches = exact((await tmdb(`search/${type}`, { ...params, language }, token)).results);
+  }
+  if (matches.length !== 1) return null;
+  const match = matches[0];
+  const [details, seasonData] = await Promise.all([
+    tmdb(`${type}/${match.id}`, { language, append_to_response: 'external_ids' }, token).catch(() => null),
+    type === 'tv' ? tmdb(`tv/${match.id}/season/${season}`, { language }, token).catch(() => null) : null,
+  ]);
+  if (part && season > 1 && seasonData?.air_date?.slice(0, 4) !== meta.releaseInfo) return null;
+  const imdb = details?.external_ids?.imdb_id || details?.imdb_id;
+  const imdbId = /^tt\d{5,12}$/.test(imdb || '') ? imdb : undefined;
+  const episodeMatch = type === 'movie' || numberedEpisodes(meta.videos, seasonData?.episodes);
+  let imdbEpisodeMatch = type === 'movie';
+  if (imdbId && type === 'tv' && episodeMatch) {
+    try {
+      const response = await fetch(`https://v3-cinemeta.strem.io/meta/series/${imdbId}.json`, {
+        signal: AbortSignal.timeout(2500),
+      });
+      if (response.ok) {
+        const { meta: imdbMeta } = await response.json();
+        const numbered = (imdbMeta?.videos || []).filter(video =>
+          typeof video.id === 'string' && video.id.startsWith(`${imdbId}:${season}:`));
+        const ids = new Set(numbered.map(video => video.id));
+        imdbEpisodeMatch = ids.size === meta.videos.length &&
+          meta.videos.every(video => ids.has(`${imdbId}:${season}:${video.episode}`));
+      }
+    } catch {}
+  }
+  return {
+    tmdb: `tmdb:${match.id}`, imdb: imdbId, season, part,
+    episodeMatch, imdbEpisodeMatch, artwork: details || match, seasonData,
+    wholeTitle: type === 'movie' || (!part && (details?.number_of_seasons === 1 ||
+      details?.seasons?.filter(item => item.season_number > 0).length === 1)),
+  };
+}
+
+async function getMapping(meta, token) {
+  if (!token || !/^\d{4}$/.test(meta.releaseInfo || '')) return null;
+  const key = `${meta.type}:${meta.id}`;
+  const cached = recalled(matchCache, key);
+  if (cached !== undefined) return cached;
+  const pending = matchTitle(meta, token).then(mapping => {
+    if (mapping) {
+      for (const alias of [mapping.tmdb, mapping.imdb].filter(Boolean)) {
+        const aliasKey = `${meta.type}:${alias}:${mapping.season}`;
+        const source = meta.id.slice(prefix.length);
+        const prior = recalled(aliasCache, aliasKey);
+        remember(aliasCache, aliasKey, prior !== undefined && prior !== source ? null : source, 3600000);
+      }
+    }
+    remember(matchCache, key, mapping, mapping ? 3600000 : 300000);
+    return mapping;
+  }).catch(() => {
+    matchCache.delete(key);
+    return null;
+  });
+  remember(matchCache, key, pending, 20000);
+  return pending;
+}
+
+function playbackId(mapping) {
+  if (!mapping?.episodeMatch) return undefined;
+  return mapping.imdb && mapping.imdbEpisodeMatch ? mapping.imdb : mapping.tmdb;
+}
+
+function addArtwork(meta, mapping) {
+  if (!mapping) return;
+  const { imdb, tmdb: tmdbId, artwork, seasonData, episodeMatch } = mapping;
+  meta.ids = { ...(imdb ? { imdb } : {}), tmdb: tmdbId.slice(5) };
+  const poster = meta.poster;
+  meta.poster = tmdbImage(seasonData?.poster_path || artwork.poster_path, 'w500') || poster;
+  meta.background = tmdbImage(artwork.backdrop_path, 'w1280') || meta.background;
+  const stills = new Map((seasonData?.episodes || []).map(episode => [episode.episode_number, episode.still_path]));
+  for (const video of meta.videos || []) {
+    video.thumbnail = (episodeMatch && tmdbImage(stills.get(video.episode), 'w300')) ||
+      (video.thumbnail === poster && tmdbImage(artwork.backdrop_path, 'w300')) || video.thumbnail;
+  }
+}
+
+async function shareSearchIds(catalog, token) {
+  if (!token) return catalog;
+  await Promise.all(catalog.metas.map(async item => {
+    try {
+      const title = await getTitle(item.id.slice(prefix.length), item.type);
+      if (!title) return;
+      const mapping = await getMapping(title.meta, token);
+      const primary = mapping?.wholeTitle && playbackId(mapping);
+      if (primary) item.id = primary;
+    } catch {}
+  }));
+  return catalog;
+}
+
+async function resolveAlias(type, alias, season, token) {
+  if (!token) return undefined;
+  const key = `${type}:${alias}:${season}`;
+  const known = recalled(aliasCache, key);
+  if (known !== undefined) return known || undefined;
+  const tmdbType = type === 'movie' ? 'movie' : 'tv';
+  const tmdbId = alias.startsWith('tmdb:')
+    ? Number(alias.slice(5))
+    : (await tmdb(`find/${alias}`, { external_source: 'imdb_id' }, token))
+      [`${tmdbType}_results`]?.[0]?.id;
+  if (!tmdbId) return undefined;
+  const details = await tmdb(`${tmdbType}/${tmdbId}`, { language: 'zh-CN' }, token);
+  const names = [...new Set(tmdbNames(details).filter(Boolean))];
+  const results = await Promise.all(names.map(name => getCatalog(type, new URLSearchParams({ search: name })).catch(() => null)));
+  const candidates = new Map(results.flatMap(result => result?.metas || []).map(item => [item.id, item]));
+  const checked = await Promise.all([...candidates.values()].filter(item => {
+    const name = normalizedTitle(namedPart(item).name);
+    return names.some(value => normalizedTitle(value) === name);
+  }).map(async item => {
+    try {
+      const id = item.id.slice(prefix.length);
+      const title = await getTitle(id, type);
+      if (!title) return undefined;
+      const mapping = await getMapping(title.meta, token);
+      return mapping?.tmdb === `tmdb:${tmdbId}` && mapping.season === season &&
+        (alias.startsWith('tmdb:') || mapping.imdb === alias) ? id : undefined;
+    } catch { return undefined; }
+  }));
+  const matches = checked.filter(Boolean);
+  if (matches.length === 1) return matches[0];
+  return undefined;
 }
 
 const browserIdleMs = 5 * 60 * 1000;
@@ -300,41 +439,8 @@ function resolveStream(id, page) {
   return requests.get(id);
 }
 
-async function handler(url) {
-  let token = tmdbToken;
-  let path = url.pathname;
-  const configured = path.match(/^\/c\/([a-f0-9]{48})(\/.*)$/);
-  if (configured) {
-    try { token = await readFile(join(configDirectory, configured[1]), 'utf8'); }
-    catch (error) {
-      if (error.code === 'ENOENT') return null;
-      throw error;
-    }
-    path = configured[2];
-  }
-  if (path === '/health') return { ok: true };
-  if (path === '/manifest.json') return token && !tmdbToken ? { ...manifest, description: manifest.description + tmdbCredit } : manifest;
-  const catalog = path.match(/^\/catalog\/(movie|series)\/([^/]+)(?:\/([^/]*))?\.json$/);
-  if (catalog) {
-    const [, type, catalogId, embedded] = catalog;
-    if (catalogId !== catalogs[type].id && !(type === 'series' && catalogId === 'kubb-test')) return null;
-    return getCatalog(type, embedded ? new URLSearchParams(embedded) : url.searchParams);
-  }
-  const media = decodeURIComponent(path).match(
-    /^\/(meta|stream)\/(movie|series)\/(kubb:([a-zA-Z0-9]{6,32})(?::(ep-[a-zA-Z0-9]{6,32}|[1-9][0-9]*))?)\.json$/,
-  );
-  if (!media) return null;
-  const [, resource, type, id, key, episodeId] = media;
-  if (resource === 'meta') {
-    if (episodeId) return null;
-    const details = await getDetails(key);
-    if (!details?.title) return null;
-    const meta = toMeta(details, type, key);
-    meta.background = imageUrl(details.background || details.backdrop) || meta.poster;
-    if (type === 'series') meta.videos = await getVideos(key, details);
-    await enrichArtwork(meta, token);
-    return { meta };
-  }
+async function getStreams(key, type, episodeId) {
+  const id = `${prefix}${key}${episodeId ? ':' + episodeId : ''}`;
   let episodeKey = episodeId?.startsWith('ep-') ? episodeId.slice(3) : undefined;
   if (type === 'series' && episodeId && !episodeKey) {
     const details = await getDetails(key);
@@ -354,6 +460,81 @@ async function handler(url) {
     return { streams: [browserLink] };
   }
 }
+
+async function handler(url) {
+  let token = tmdbToken;
+  let path = url.pathname;
+  const configured = path.match(/^\/c\/([a-f0-9]{48})(\/.*)$/);
+  if (configured) {
+    try { token = await readFile(join(configDirectory, configured[1]), 'utf8'); }
+    catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    path = configured[2];
+  }
+  if (path === '/health') return { ok: true };
+  if (path === '/manifest.json') {
+    if (!token) return manifest;
+    const idPrefixes = [prefix, 'tmdb:', 'tt'];
+    return {
+      ...manifest,
+      description: tmdbToken ? manifest.description : manifest.description + tmdbCredit,
+      idPrefixes,
+      resources: manifest.resources.map(resource => typeof resource === 'string' ? resource : { ...resource, idPrefixes }),
+    };
+  }
+  const catalog = path.match(/^\/catalog\/(movie|series)\/([^/]+)(?:\/([^/]*))?\.json$/);
+  if (catalog) {
+    const [, type, catalogId, embedded] = catalog;
+    if (catalogId !== catalogs[type].id && !(type === 'series' && catalogId === 'kubb-test')) return null;
+    const extra = embedded ? new URLSearchParams(embedded) : url.searchParams;
+    const results = await getCatalog(type, extra);
+    return extra.get('search') ? shareSearchIds(results, token) : results;
+  }
+  const media = decodeURIComponent(path).match(/^\/(meta|stream)\/(movie|series)\/(.+)\.json$/);
+  if (!media) return null;
+  const [, resource, type, requested] = media;
+  const native = requested.match(/^kubb:([a-zA-Z0-9]{6,32})(?::(ep-[a-zA-Z0-9]{6,32}|[1-9][0-9]*))?$/);
+  const alias = requested.match(/^(tmdb:\d{1,12}|tt\d{5,12})(?::([1-9]\d{0,2}):([1-9]\d{0,5}))?$/);
+  if (!native && !alias) return null;
+  const sharedSeason = Number(alias?.[2] || 1);
+  let id = native?.[1];
+  if (alias) {
+    if (!token || (resource === 'meta' && alias[2]) ||
+        (resource === 'stream' && (type === 'series') !== Boolean(alias[2]))) return null;
+    try { id = await resolveAlias(type, alias[1], sharedSeason, token); }
+    catch { return resource === 'stream' ? { streams: [] } : null; }
+    if (!id) return resource === 'stream' ? { streams: [] } : null;
+  }
+  if (resource === 'stream' && native) return getStreams(id, type, native[2]);
+  if (resource === 'meta' && native?.[2]) return null;
+  const title = await getTitle(id, type);
+  if (!title) return null;
+  const mapping = await getMapping(title.meta, token);
+  if (alias && (!mapping || mapping.season !== sharedSeason || ![mapping.imdb, mapping.tmdb].includes(alias[1]))) {
+    return resource === 'stream' ? { streams: [] } : null;
+  }
+  if (resource === 'stream') {
+    if (!mapping.episodeMatch || (type === 'series' && alias[1] === mapping.imdb && !mapping.imdbEpisodeMatch)) {
+      return { streams: [] };
+    }
+    const video = title.meta.videos?.find(item => item.episode === Number(alias[3]));
+    return getStreams(id, type, video?.id.split(':').at(-1));
+  }
+  const { meta } = title;
+  addArtwork(meta, mapping);
+  const primary = alias?.[1] || playbackId(mapping);
+  if (alias) meta.id = alias[1];
+  if (mapping?.episodeMatch && primary && (primary !== mapping.imdb || mapping.imdbEpisodeMatch)) {
+    for (const video of meta.videos || []) {
+      video.id = `${primary}:${mapping.season}:${video.episode}`;
+      video.season = mapping.season;
+    }
+  }
+  return { meta };
+}
+
 
 const configDirectory = process.env.KUBB_CONFIG_DIR || '/app/config';
 const configurationPage = `<!doctype html>

@@ -28,3 +28,9 @@ You can set `TMDB_READ_TOKEN` in the Compose environment to provide artwork for 
 The container starts Chromium when it needs to read the HLS playlist from Kubb.tv's player and closes it after five minutes without a stream lookup. Browsing and search do not start Chromium. Stremio fetches the video directly, so playback depends on the client device's access to that stream. **Kubb.tv in browser** opens the original player.
 
 This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+## Shared title IDs
+
+With a TMDB token configured, Kubb.tv links its own IDs to TMDB and IMDb. Verified matches in search can use a shared ID, which lets Kubb.tv and other compatible add-ons such as XiaobaoTV return sources on the same title page. Browse catalogs retain Kubb.tv IDs, and older Kubb.tv links still work.
+
+Series use shared playback IDs only when episode numbering matches. IMDb episode IDs also require agreement with Cinemeta. Uncertain results retain Kubb.tv video IDs.
