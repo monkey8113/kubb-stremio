@@ -17,7 +17,7 @@ const catalogs = {
 };
 const manifest = {
   id: 'local.kubb.stremio',
-  version: '0.4.0',
+  version: '0.4.1',
   name: 'Kubb.tv',
   description: 'Browse and search Kubb.tv movies and series.',
   behaviorHints: { configurable: true },
@@ -255,10 +255,14 @@ async function matchTitle(meta, token) {
     tmdb(`${type}/${match.id}`, { language, append_to_response: 'external_ids' }, token).catch(() => null),
     type === 'tv' ? tmdb(`tv/${match.id}/season/${season}`, { language }, token).catch(() => null) : null,
   ]);
-  if (part && season > 1 && seasonData?.air_date?.slice(0, 4) !== meta.releaseInfo) return null;
   const imdb = details?.external_ids?.imdb_id || details?.imdb_id;
   const imdbId = /^tt\d{5,12}$/.test(imdb || '') ? imdb : undefined;
   const episodeMatch = type === 'movie' || numberedEpisodes(meta.videos, seasonData?.episodes);
+  if (part && season > 1) {
+    const year = Number(seasonData?.air_date?.slice(0, 4));
+    const difference = Math.abs(year - Number(meta.releaseInfo));
+    if (difference !== 0 && !(difference === 1 && episodeMatch)) return null;
+  }
   let imdbEpisodeMatch = type === 'movie';
   if (imdbId && type === 'tv' && episodeMatch) {
     try {
